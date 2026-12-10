@@ -1,0 +1,147 @@
+name: Build Low-Latency Audio Driver
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      skip_arm64:
+        description: 'Вырезать ARM64 из build.ps1 (быстрее и надёжнее, если нужен только x64)'
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    name: Build Windows Driver & ASIO
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout low-latency-audio
+        uses: actions/checkout@v7
+
+      - name: Checkout ASIO SDK (langlauf/asiosdk)
+        uses: actions/checkout@v7
+        with:
+          repository: langlauf/asiosdk
+          path: _asiosdk
+
+      - name: Copy ASIO SDK files to src/uac2-asio/asio
+        shell: pwsh
+        run: |
+          $targetDir = Join-Path $env:GITHUB_WORKSPACE "src\uac2-asio\asio"
+          $asioCommon = Join-Path $env:GITHUB_WORKSPACE "_asiosdk\common"
+
+          if (-not (Test-Path $targetDir)) {
+            New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+          }
+
+          if (Test-Path (Join-Path $targetDir "readme.md")) {
+            Write-Host "=== src/uac2-asio/asio/readme.md ==="
+            Get-Content (Join-Path $targetDir "readme.md")
+          }
+
+          Copy-Item -Path "$asioCommon\*.h", "$asioCommon\*.cpp" -Destination $targetDir -Force
+          Write-Host "=== Copied ASIO SDK files ==="
+          Get-ChildItem $targetDir | Select-Object Name, Length
+
+          # Чистим временную папку с SDK, чтобы не болталась в workspace
+          Remove-Item -Path (Join-Path $env:GITHUB_WORKSPACE "_asiosdk") -Recurse -Force
+
+      - name: Patch build.ps1 (repoRoot & optional ARM64 skip)
+        shell: pwsh
+        run: |
+          $buildScript = Join-Path $env:GITHUB_WORKSPACE "build\build.ps1"
+          if (-not (Test-Path $buildScript)) {
+            Write-Warning "build\build.ps1 не найден! Проверь структуру ветки в форке."
+            exit 0
+          }
+
+          $content = Get-Content $buildScript -Raw
+
+          # Если в скрипте захардкожен $repoRoot = "C:\...", меняем на текущий путь репо
+          $ws = $env:GITHUB_WORKSPACE.Replace('\', '\\')
+          $patched = [regex]::Replace(
+            $content,
+            '(?m)^(\$repoRoot\s*=\s*)["''][^"'']+["'']',
+            "`$1'$($env:GITHUB_WORKSPACE)'"
+          )
+
+          # Если включён skip_arm64 — убираем ARM64 из списка платформ, если он там явно задан
+          if ('${{ inputs.skip_arm64 }}' -eq 'true' -or '${{ github.event_name }}' -ne 'workflow_dispatch') {
+            $patched = $patched -replace '("arm64"|\x27arm64\x27)\s*,?', ''
+            $patched = $patched -replace ',\s*\)', ')'
+          }
+
+          if ($patched -ne $content) {
+            Set-Content -Path $buildScript -Value $patched -Encoding UTF8
+            Write-Host "build.ps1 успешно пропатчен."
+          }
+
+          Write-Host "=== Итоговый build/build.ps1 ==="
+          Get-Content $buildScript
+
+      - name: Build with VS 2022 + WDK environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Инициализируем окружение VS 2022 без сторонних Node20-экшенов
+          $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vsWhere -latest -products * -property installationPath
+          if (-not $vsPath) { throw "Visual Studio не найдена!" }
+
+          Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=amd64 -host_arch=amd64"
+
+          # На всякий случай восстанавливаем NuGet-пакеты (нужно для WinUI-шной панели управления, если она собирается)
+          Get-ChildItem -Recurse -Filter "*.sln" | ForEach-Object {
+            Write-Host "Restoring NuGet for $($_.FullName)"
+            nuget restore $_.FullName -NonInteractive
+          }
+
+          if (Test-Path ".\build\build.ps1") {
+            Write-Host "=== Running build/build.ps1 ==="
+            & .\build\build.ps1
+          } else {
+            Write-Host "=== Fallback: building .sln files directly via MSBuild ==="
+            Get-ChildItem -Path ".\src" -Recurse -Filter "*.sln" | ForEach-Object {
+              Write-Host "Building $($_.FullName)..."
+              msbuild $_.FullName /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+            }
+          }
+
+      - name: Collect built binaries & driver files
+        if: always()
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "_artifacts"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          # Забираем всё из staging/release, если build.ps1 их создал
+          foreach ($dir in @("build\staging", "build\release", "build\output")) {
+            if (Test-Path $dir) {
+              $dest = Join-Path $outDir ($dir -replace '\\', '_')
+              Copy-Item -Path $dir -Destination $dest -Recurse -Force
+            }
+          }
+
+          # Плюс страхуемся и собираем все ключевые артефакты из src (на случай падения инсталлятора)
+          $fallbackDir = Join-Path $outDir "binaries"
+          New-Item -ItemType Directory -Path $fallbackDir -Force | Out-Null
+          Get-ChildItem -Path "src" -Recurse -Include *.sys, *.inf, *.cat, *.msi, *.dll, *.exe |
+            Where-Object { $_.FullName -notmatch '\\(obj|packages|\.vs)\\' } |
+            ForEach-Object {
+              Copy-Item $_.FullName -Destination $fallbackDir -Force
+            }
+
+          Get-ChildItem $outDir -Recurse | Select-Object FullName, Length
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: low-latency-audio-build
+          path: _artifacts
+          if-no-files-found: warn
