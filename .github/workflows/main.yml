@@ -164,10 +164,16 @@ jobs:
             }
           }
 
+          # Забираем панель управления целиком со всеми .pri, .xbf, ресурсами и т.д.
+          $cpOut = Join-Path $root "src\vsfiles\out\USBAsioControlPanel"
+          if (Test-Path $cpOut) {
+            Copy-Item -Path $cpOut -Destination (Join-Path $outDir "USBAsioControlPanel") -Recurse -Force
+          }
+
           $fallbackDir = Join-Path $outDir "binaries"
           New-Item -ItemType Directory -Path $fallbackDir -Force | Out-Null
 
-          Get-ChildItem -Path $root -Recurse -Include *.sys, *.inf, *.cat, *.msi, *.dll, *.exe |
+          Get-ChildItem -Path $root -Recurse -Include *.sys, *.inf, *.cat, *.msi, *.dll, *.exe, *.pri, *.xbf |
             Where-Object { $_.FullName -notmatch '\\(_artifacts|\.git|obj|packages|\.vs)\\' } |
             ForEach-Object {
               $rel = $_.FullName.Substring($root.Length).TrimStart('\')
