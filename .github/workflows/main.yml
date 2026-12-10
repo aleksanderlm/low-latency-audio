@@ -48,52 +48,67 @@ jobs:
 
           Remove-Item -Path (Join-Path $env:GITHUB_WORKSPACE "_asiosdk") -Recurse -Force
 
-      - name: Inspect and safely patch build.ps1
+      - name: Inspect and safely patch build.ps1 & WiX paths
         shell: pwsh
         run: |
-          $buildScript = Join-Path $env:GITHUB_WORKSPACE "build\build.ps1"
-          if (-not (Test-Path $buildScript)) {
-            Write-Warning "build\build.ps1 не найден! Проверь структуру ветки в форке."
-            exit 0
-          }
+          $wsNoSlash = $env:GITHUB_WORKSPACE.TrimEnd('\')
+          $wsWithSlash = $wsNoSlash + '\'
 
-          $content = Get-Content $buildScript -Raw
-          $patched = $content
+          $buildScript = Join-Path $wsNoSlash "build\build.ps1"
+          if (Test-Path $buildScript) {
+            $content = Get-Content $buildScript -Raw
+            $patched = $content
 
-          # Важно: со слэшем на конце, т.к. скрипт делает $repoRoot + "src\"
-          $ws = $env:GITHUB_WORKSPACE.TrimEnd('\') + '\'
-          $patched = [regex]::Replace(
-            $patched,
-            '(?m)^(\$repoRoot\s*=\s*)["''][A-Za-z]:\\[^"'']+["'']',
-            "`$1'$ws'"
-          )
-
-          # Чтобы падение MSBuild честно роняло джобу, а не возвращало 0
-          $patched = [regex]::Replace($patched, '(?m)^\s*exit;\s*$', '            exit 1;')
-
-          # ARM64 режем ТОЛЬКО при ручном запуске с skip_arm64=true и ТОЛЬКО внутри @("x64", "arm64")
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.skip_arm64 }}' -eq 'true') {
+            # Подменяем $repoRoot со слэшем на конце, т.к. скрипт делает $repoRoot + "src\"
             $patched = [regex]::Replace(
               $patched,
-              '(?i)@\(\s*["'']x64["'']\s*,\s*["'']arm64["'']\s*\)',
-              '@("x64")'
+              '(?m)^(\$repoRoot\s*=\s*)["''][A-Za-z]:\\[^"'']+["'']',
+              "`$1'$wsWithSlash'"
             )
-            $patched = [regex]::Replace(
-              $patched,
-              '(?i)@\(\s*["'']arm64["'']\s*,\s*["'']x64["'']\s*\)',
-              '@("x64")'
-            )
-          }
 
-          if ($patched -ne $content) {
-            Set-Content -Path $buildScript -Value $patched -Encoding UTF8
-            Write-Host "build.ps1 аккуратно пропатчен."
+            # Чтобы падение MSBuild честно роняло джобу, а не возвращало 0
+            $patched = [regex]::Replace($patched, '(?m)^\s*exit;\s*$', '            exit 1;')
+
+            # ARM64 режем ТОЛЬКО при ручном запуске с skip_arm64=true и ТОЛЬКО внутри @("x64", "arm64")
+            if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.skip_arm64 }}' -eq 'true') {
+              $patched = [regex]::Replace(
+                $patched,
+                '(?i)@\(\s*["'']x64["'']\s*,\s*["'']arm64["'']\s*\)',
+                '@("x64")'
+              )
+              $patched = [regex]::Replace(
+                $patched,
+                '(?i)@\(\s*["'']arm64["'']\s*,\s*["'']x64["'']\s*\)',
+                '@("x64")'
+              )
+            }
+
+            if ($patched -ne $content) {
+              Set-Content -Path $buildScript -Value $patched -Encoding UTF8
+              Write-Host "build.ps1 аккуратно пропатчен."
+            } else {
+              Write-Host "build.ps1 не требует патчей, запускаем как есть."
+            }
+
+            Write-Host "=== build/build.ps1 ==="
+            Get-Content $buildScript
           } else {
-            Write-Host "build.ps1 не требует патчей, запускаем как есть."
+            Write-Warning "build\build.ps1 не найден! Проверь структуру ветки в форке."
           }
 
-          Write-Host "=== build/build.ps1 ==="
-          Get-Content $buildScript
+          # Патчим захардкоженные локальные пути разрабов (вроде G:\Github\microsoft\low-latency-audio) в .wxs файлах
+          Get-ChildItem -Path (Join-Path $wsNoSlash "src") -Recurse -Filter "*.wxs" | ForEach-Object {
+            $wxs = Get-Content $_.FullName -Raw
+            $wxsPatched = [regex]::Replace(
+              $wxs,
+              '(?i)[A-Za-z]:\\(?!a\\low-latency-audio\\low-latency-audio)[^"''<>]*?low-latency-audio',
+              $wsNoSlash
+            )
+            if ($wxsPatched -ne $wxs) {
+              Set-Content -Path $_.FullName -Value $wxsPatched -Encoding UTF8
+              Write-Host "Patched hardcoded path in $($_.FullName)"
+            }
+          }
 
       - name: Build with VS 2022 + WDK environment
         shell: pwsh
