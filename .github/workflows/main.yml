@@ -49,7 +49,7 @@ jobs:
           # Чистим временную папку с SDK, чтобы не болталась в workspace
           Remove-Item -Path (Join-Path $env:GITHUB_WORKSPACE "_asiosdk") -Recurse -Force
 
-      - name: Patch build.ps1 (repoRoot & optional ARM64 skip)
+      - name: Inspect and safely patch build.ps1
         shell: pwsh
         run: |
           $buildScript = Join-Path $env:GITHUB_WORKSPACE "build\build.ps1"
@@ -59,29 +59,39 @@ jobs:
           }
 
           $content = Get-Content $buildScript -Raw
+          $patched = $content
 
-          # Если в скрипте захардкожен $repoRoot = "C:\...", меняем на текущий путь репо
-          $ws = $env:GITHUB_WORKSPACE.Replace('\', '\\')
+          # 1. Меняем только явно захардкоженный путь вида $repoRoot = "C:\..." (если такой остался)
           $patched = [regex]::Replace(
-            $content,
-            '(?m)^(\$repoRoot\s*=\s*)["''][^"'']+["'']',
+            $patched,
+            '(?m)^(\$repoRoot\s*=\s*)["''][A-Za-z]:\\[^"'']+["'']',
             "`$1'$($env:GITHUB_WORKSPACE)'"
           )
 
-          # Если включён skip_arm64 — убираем ARM64 из списка платформ, если он там явно задан
-          if ('${{ inputs.skip_arm64 }}' -eq 'true' -or '${{ github.event_name }}' -ne 'workflow_dispatch') {
-            $patched = $patched -replace '("arm64"|\x27arm64\x27)\s*,?', ''
-            $patched = $patched -replace ',\s*\)', ')'
+          # 2. ARM64 режем ТОЛЬКО при ручном запуске с skip_arm64=true и ТОЛЬКО внутри @("x64", "arm64")
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.skip_arm64 }}' -eq 'true') {
+            $patched = [regex]::Replace(
+              $patched,
+              '(?i)@\(\s*["'']x64["'']\s*,\s*["'']arm64["'']\s*\)',
+              '@("x64")'
+            )
+            $patched = [regex]::Replace(
+              $patched,
+              '(?i)@\(\s*["'']arm64["'']\s*,\s*["'']x64["'']\s*\)',
+              '@("x64")'
+            )
           }
 
           if ($patched -ne $content) {
             Set-Content -Path $buildScript -Value $patched -Encoding UTF8
-            Write-Host "build.ps1 успешно пропатчен."
+            Write-Host "build.ps1 аккуратно пропатчен."
+          } else {
+            Write-Host "build.ps1 не требует патчей, запускаем как есть."
           }
 
-          Write-Host "=== Итоговый build/build.ps1 ==="
+          Write-Host "=== build/build.ps1 ==="
           Get-Content $buildScript
-
+          
       - name: Build with VS 2022 + WDK environment
         shell: pwsh
         run: |
