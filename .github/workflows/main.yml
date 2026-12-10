@@ -60,12 +60,16 @@ jobs:
           $content = Get-Content $buildScript -Raw
           $patched = $content
 
-          # Меняем только явно захардкоженный путь вида $repoRoot = "C:\..."
+          # Важно: со слэшем на конце, т.к. скрипт делает $repoRoot + "src\"
+          $ws = $env:GITHUB_WORKSPACE.TrimEnd('\') + '\'
           $patched = [regex]::Replace(
             $patched,
             '(?m)^(\$repoRoot\s*=\s*)["''][A-Za-z]:\\[^"'']+["'']',
-            "`$1'$($env:GITHUB_WORKSPACE)'"
+            "`$1'$ws'"
           )
+
+          # Чтобы падение MSBuild честно роняло джобу, а не возвращало 0
+          $patched = [regex]::Replace($patched, '(?m)^\s*exit;\s*$', '            exit 1;')
 
           # ARM64 режем ТОЛЬКО при ручном запуске с skip_arm64=true и ТОЛЬКО внутри @("x64", "arm64")
           if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.skip_arm64 }}' -eq 'true') {
