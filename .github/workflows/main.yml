@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       skip_arm64:
-        description: 'Вырезать ARM64 из build.ps1 (быстрее и надёжнее, если нужен только x64)'
+        description: 'Вырезать ARM64 из массива платформ в build.ps1'
         type: boolean
-        default: true
+        default: false
 
 jobs:
   build:
@@ -46,7 +46,6 @@ jobs:
           Write-Host "=== Copied ASIO SDK files ==="
           Get-ChildItem $targetDir | Select-Object Name, Length
 
-          # Чистим временную папку с SDK, чтобы не болталась в workspace
           Remove-Item -Path (Join-Path $env:GITHUB_WORKSPACE "_asiosdk") -Recurse -Force
 
       - name: Inspect and safely patch build.ps1
@@ -61,14 +60,14 @@ jobs:
           $content = Get-Content $buildScript -Raw
           $patched = $content
 
-          # 1. Меняем только явно захардкоженный путь вида $repoRoot = "C:\..." (если такой остался)
+          # Меняем только явно захардкоженный путь вида $repoRoot = "C:\..."
           $patched = [regex]::Replace(
             $patched,
             '(?m)^(\$repoRoot\s*=\s*)["''][A-Za-z]:\\[^"'']+["'']',
             "`$1'$($env:GITHUB_WORKSPACE)'"
           )
 
-          # 2. ARM64 режем ТОЛЬКО при ручном запуске с skip_arm64=true и ТОЛЬКО внутри @("x64", "arm64")
+          # ARM64 режем ТОЛЬКО при ручном запуске с skip_arm64=true и ТОЛЬКО внутри @("x64", "arm64")
           if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.skip_arm64 }}' -eq 'true') {
             $patched = [regex]::Replace(
               $patched,
@@ -91,13 +90,12 @@ jobs:
 
           Write-Host "=== build/build.ps1 ==="
           Get-Content $buildScript
-          
+
       - name: Build with VS 2022 + WDK environment
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          # Инициализируем окружение VS 2022 без сторонних Node20-экшенов
           $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vsWhere -latest -products * -property installationPath
           if (-not $vsPath) { throw "Visual Studio не найдена!" }
@@ -105,20 +103,30 @@ jobs:
           Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=amd64 -host_arch=amd64"
 
-          # На всякий случай восстанавливаем NuGet-пакеты (нужно для WinUI-шной панели управления, если она собирается)
           Get-ChildItem -Recurse -Filter "*.sln" | ForEach-Object {
             Write-Host "Restoring NuGet for $($_.FullName)"
             nuget restore $_.FullName -NonInteractive
           }
 
           if (Test-Path ".\build\build.ps1") {
-            Write-Host "=== Running build/build.ps1 ==="
-            & .\build\build.ps1
+            Write-Host "=== Running build/build.ps1 from ./build ==="
+            Push-Location ".\build"
+            try {
+              & .\build.ps1
+              if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+                throw "build.ps1 failed with exit code $LASTEXITCODE"
+              }
+            } finally {
+              Pop-Location
+            }
           } else {
             Write-Host "=== Fallback: building .sln files directly via MSBuild ==="
             Get-ChildItem -Path ".\src" -Recurse -Filter "*.sln" | ForEach-Object {
               Write-Host "Building $($_.FullName)..."
               msbuild $_.FullName /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+              if ($LASTEXITCODE -ne 0) {
+                throw "MSBuild failed for $($_.FullName)"
+              }
             }
           }
 
@@ -126,10 +134,10 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $outDir = Join-Path $env:GITHUB_WORKSPACE "_artifacts"
+          $root = (Get-Location).Path
+          $outDir = Join-Path $root "_artifacts"
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-          # Забираем всё из staging/release, если build.ps1 их создал
           foreach ($dir in @("build\staging", "build\release", "build\output")) {
             if (Test-Path $dir) {
               $dest = Join-Path $outDir ($dir -replace '\\', '_')
@@ -137,16 +145,20 @@ jobs:
             }
           }
 
-          # Плюс страхуемся и собираем все ключевые артефакты из src (на случай падения инсталлятора)
           $fallbackDir = Join-Path $outDir "binaries"
           New-Item -ItemType Directory -Path $fallbackDir -Force | Out-Null
-          Get-ChildItem -Path "src" -Recurse -Include *.sys, *.inf, *.cat, *.msi, *.dll, *.exe |
-            Where-Object { $_.FullName -notmatch '\\(obj|packages|\.vs)\\' } |
+
+          Get-ChildItem -Path $root -Recurse -Include *.sys, *.inf, *.cat, *.msi, *.dll, *.exe |
+            Where-Object { $_.FullName -notmatch '\\(_artifacts|\.git|obj|packages|\.vs)\\' } |
             ForEach-Object {
-              Copy-Item $_.FullName -Destination $fallbackDir -Force
+              $rel = $_.FullName.Substring($root.Length).TrimStart('\')
+              $dest = Join-Path $fallbackDir $rel
+              New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
+              Copy-Item $_.FullName -Destination $dest -Force
             }
 
-          Get-ChildItem $outDir -Recurse | Select-Object FullName, Length
+          Write-Host "=== Collected artifacts ==="
+          Get-ChildItem $outDir -Recurse -File | Select-Object FullName, Length
 
       - name: Upload build artifacts
         if: always()
