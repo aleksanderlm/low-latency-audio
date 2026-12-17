@@ -15,6 +15,16 @@ on:
         description: 'Накатить PR #55 (отключить USB selective suspend по умолчанию)'
         type: boolean
         default: true
+      out_offset:
+        description: 'OutputBufferOperationOffset для 4–48 (0xb0000002=2мс, 0xb0000001=1мс, 0xf0000006=0.75мс, 0xf0000004=0.5мс, 0xf0000002=0.25мс)'
+        type: choice
+        default: '0xb0000001'
+        options:
+          - '0xb0000002'
+          - '0xb0000001'
+          - '0xf0000006'
+          - '0xf0000004'
+          - '0xf0000002'
 
 jobs:
   build:
@@ -73,6 +83,26 @@ jobs:
           }
           Set-Content -Path $vm -Value $patched -Encoding UTF8 -NoNewline
           Write-Host "Низкие буферы в AsioViewModel.cpp разблокированы."
+
+      - name: Tune OutputBufferOperationOffset for low buffers (4-48)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $offset = '${{ inputs.out_offset }}'
+          if (-not $offset) { $offset = '0xb0000001' }
+          if ($offset -eq '0xb0000002') {
+            Write-Host "Оставляю стоковый 0xb0000002 (2.0 мс)."
+            exit 0
+          }
+          $file = "src\uac2-driver\AudioIsochronousEngine.cpp"
+          $content = Get-Content $file -Raw
+          $matchesCount = ([regex]::Matches($content, '0xb0000002')).Count
+          if ($matchesCount -eq 0) {
+            throw "Не нашёл 0xb0000002 в $file"
+          }
+          $patched = $content -replace '0xb0000002', $offset
+          Set-Content -Path $file -Value $patched -Encoding UTF8 -NoNewline
+          Write-Host "Заменил $matchesCount вхождений 0xb0000002 -> $offset"
 
       - name: Build with build-all.ps1
         shell: pwsh
