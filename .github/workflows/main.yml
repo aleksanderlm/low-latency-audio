@@ -60,6 +60,20 @@ jobs:
           Remove-Item _pr55.patch -Force
           Write-Host "PR #55 накачен."
 
+      - name: Unlock low buffer sizes in Control Panel (remove #if _DEBUG)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vm = "src\asio-control-panel\AsioViewModel.cpp"
+          $content = Get-Content $vm -Raw
+          $pattern = '(?s)(#if _DEBUG\r?\n)(.*?m_bufferSizes\.Append\(static_cast<uint16_t>\(4 \* bufferCoefficient\)\);.*?\r?\n)(#endif)'
+          $patched = [regex]::Replace($content, $pattern, '$2')
+          if ($patched -eq $content) {
+            throw "Не нашёл блок #if _DEBUG вокруг LoadBufferSizes в $vm"
+          }
+          Set-Content -Path $vm -Value $patched -Encoding UTF8 -NoNewline
+          Write-Host "Низкие буферы в AsioViewModel.cpp разблокированы."
+
       - name: Build with build-all.ps1
         shell: pwsh
         run: |
