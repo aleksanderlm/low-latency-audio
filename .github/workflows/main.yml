@@ -7,24 +7,28 @@ on:
     branches: [ main ]
   workflow_dispatch:
     inputs:
-      skip_arm64:
-        description: 'Вырезать ARM64 из массива платформ в build.ps1'
+      build_arm64:
+        description: 'Собирать также ARM64'
         type: boolean
         default: false
+      apply_idle_fix:
+        description: 'Накатить PR #55 (отключить USB selective suspend по умолчанию)'
+        type: boolean
+        default: true
 
 jobs:
   build:
-    name: Build Windows Driver & ASIO
+    name: Build Driver, ASIO, Control Panel & Selector
     runs-on: windows-2022
 
     steps:
       - name: Checkout low-latency-audio
         uses: actions/checkout@v7
 
-      - name: Checkout ASIO SDK (langlauf/asiosdk)
+      - name: Checkout ASIO SDK 2.3.5 (aleksanderlm/asiosdk)
         uses: actions/checkout@v7
         with:
-          repository: langlauf/asiosdk
+          repository: aleksanderlm/asiosdk
           path: _asiosdk
 
       - name: Copy ASIO SDK files to src/uac2-asio/asio
@@ -37,80 +41,26 @@ jobs:
             New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
           }
 
-          if (Test-Path (Join-Path $targetDir "readme.md")) {
-            Write-Host "=== src/uac2-asio/asio/readme.md ==="
-            Get-Content (Join-Path $targetDir "readme.md")
-          }
-
           Copy-Item -Path "$asioCommon\*.h", "$asioCommon\*.cpp" -Destination $targetDir -Force
-          Write-Host "=== Copied ASIO SDK files ==="
-          Get-ChildItem $targetDir | Select-Object Name, Length
-
           Remove-Item -Path (Join-Path $env:GITHUB_WORKSPACE "_asiosdk") -Recurse -Force
 
-      - name: Inspect and safely patch build.ps1 & WiX paths
+      - name: Apply PR #55 (disable USB selective suspend by default)
+        if: github.event_name != 'workflow_dispatch' || inputs.apply_idle_fix
         shell: pwsh
         run: |
-          $wsNoSlash = $env:GITHUB_WORKSPACE.TrimEnd('\')
-          $wsWithSlash = $wsNoSlash + '\'
-
-          $buildScript = Join-Path $wsNoSlash "build\build.ps1"
-          if (Test-Path $buildScript) {
-            $content = Get-Content $buildScript -Raw
-            $patched = $content
-
-            # Подменяем $repoRoot со слэшем на конце, т.к. скрипт делает $repoRoot + "src\"
-            $patched = [regex]::Replace(
-              $patched,
-              '(?m)^(\$repoRoot\s*=\s*)["''][A-Za-z]:\\[^"'']+["'']',
-              "`$1'$wsWithSlash'"
-            )
-
-            # Чтобы падение MSBuild честно роняло джобу, а не возвращало 0
-            $patched = [regex]::Replace($patched, '(?m)^\s*exit;\s*$', '            exit 1;')
-
-            # ARM64 режем ТОЛЬКО при ручном запуске с skip_arm64=true и ТОЛЬКО внутри @("x64", "arm64")
-            if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.skip_arm64 }}' -eq 'true') {
-              $patched = [regex]::Replace(
-                $patched,
-                '(?i)@\(\s*["'']x64["'']\s*,\s*["'']arm64["'']\s*\)',
-                '@("x64")'
-              )
-              $patched = [regex]::Replace(
-                $patched,
-                '(?i)@\(\s*["'']arm64["'']\s*,\s*["'']x64["'']\s*\)',
-                '@("x64")'
-              )
-            }
-
-            if ($patched -ne $content) {
-              Set-Content -Path $buildScript -Value $patched -Encoding UTF8
-              Write-Host "build.ps1 аккуратно пропатчен."
-            } else {
-              Write-Host "build.ps1 не требует патчей, запускаем как есть."
-            }
-
-            Write-Host "=== build/build.ps1 ==="
-            Get-Content $buildScript
-          } else {
-            Write-Warning "build\build.ps1 не найден! Проверь структуру ветки в форке."
+          $ErrorActionPreference = "Stop"
+          if (Select-String -Path "src\uac2-driver\USBAudio2-ACX.inf" -Pattern "WdfDefaultIdleInWorkingState" -Quiet) {
+            Write-Host "PR #55 уже есть в исходниках, пропускаю."
+            exit 0
           }
+          $patchUrl = "https://github.com/microsoft/low-latency-audio/commit/b264256f71348fe5377a7096cde354517f0f8067.patch"
+          Invoke-WebRequest -Uri $patchUrl -OutFile "_pr55.patch"
+          git apply --check _pr55.patch
+          git apply _pr55.patch
+          Remove-Item _pr55.patch -Force
+          Write-Host "PR #55 накачен."
 
-          # Патчим захардкоженные локальные пути разрабов (вроде G:\Github\microsoft\low-latency-audio) в .wxs файлах
-          Get-ChildItem -Path (Join-Path $wsNoSlash "src") -Recurse -Filter "*.wxs" | ForEach-Object {
-            $wxs = Get-Content $_.FullName -Raw
-            $wxsPatched = [regex]::Replace(
-              $wxs,
-              '(?i)[A-Za-z]:\\(?!a\\low-latency-audio\\low-latency-audio)[^"''<>]*?low-latency-audio',
-              $wsNoSlash
-            )
-            if ($wxsPatched -ne $wxs) {
-              Set-Content -Path $_.FullName -Value $wxsPatched -Encoding UTF8
-              Write-Host "Patched hardcoded path in $($_.FullName)"
-            }
-          }
-
-      - name: Build with VS 2022 + WDK environment
+      - name: Build with build-all.ps1
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -122,73 +72,25 @@ jobs:
           Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=amd64 -host_arch=amd64"
 
-          Get-ChildItem -Recurse -Filter "*.sln" | ForEach-Object {
-            Write-Host "Restoring NuGet for $($_.FullName)"
-            nuget restore $_.FullName -NonInteractive
-          }
-
-          if (Test-Path ".\build\build.ps1") {
-            Write-Host "=== Running build/build.ps1 from ./build ==="
-            Push-Location ".\build"
-            try {
-              & .\build.ps1
-              if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-                throw "build.ps1 failed with exit code $LASTEXITCODE"
-              }
-            } finally {
-              Pop-Location
-            }
+          $platforms = if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.build_arm64 }}' -eq 'true') {
+            @('x64', 'Arm64')
           } else {
-            Write-Host "=== Fallback: building .sln files directly via MSBuild ==="
-            Get-ChildItem -Path ".\src" -Recurse -Filter "*.sln" | ForEach-Object {
-              Write-Host "Building $($_.FullName)..."
-              msbuild $_.FullName /p:Configuration=Release /p:Platform=x64 /m /v:minimal
-              if ($LASTEXITCODE -ne 0) {
-                throw "MSBuild failed for $($_.FullName)"
-              }
-            }
+            @('x64')
           }
 
-      - name: Collect built binaries & driver files
-        if: always()
-        shell: pwsh
-        run: |
-          $root = (Get-Location).Path
-          $outDir = Join-Path $root "_artifacts"
-          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          & .\build\build-all.ps1 `
+            -Target Driver,Asio,Apps,Stage `
+            -Platform $platforms `
+            -Configuration Release
 
-          foreach ($dir in @("build\staging", "build\release", "build\output")) {
-            if (Test-Path $dir) {
-              $dest = Join-Path $outDir ($dir -replace '\\', '_')
-              Copy-Item -Path $dir -Destination $dest -Recurse -Force
-            }
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            throw "build-all.ps1 failed with exit code $LASTEXITCODE"
           }
-
-          # Забираем панель управления целиком со всеми .pri, .xbf, ресурсами и т.д.
-          $cpOut = Join-Path $root "src\vsfiles\out\USBAsioControlPanel"
-          if (Test-Path $cpOut) {
-            Copy-Item -Path $cpOut -Destination (Join-Path $outDir "USBAsioControlPanel") -Recurse -Force
-          }
-
-          $fallbackDir = Join-Path $outDir "binaries"
-          New-Item -ItemType Directory -Path $fallbackDir -Force | Out-Null
-
-          Get-ChildItem -Path $root -Recurse -Include *.sys, *.inf, *.cat, *.msi, *.dll, *.exe, *.pri, *.xbf |
-            Where-Object { $_.FullName -notmatch '\\(_artifacts|\.git|obj|packages|\.vs)\\' } |
-            ForEach-Object {
-              $rel = $_.FullName.Substring($root.Length).TrimStart('\')
-              $dest = Join-Path $fallbackDir $rel
-              New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
-              Copy-Item $_.FullName -Destination $dest -Force
-            }
-
-          Write-Host "=== Collected artifacts ==="
-          Get-ChildItem $outDir -Recurse -File | Select-Object FullName, Length
 
       - name: Upload build artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: low-latency-audio-build
-          path: _artifacts
+          path: build/staging/installer
           if-no-files-found: warn
