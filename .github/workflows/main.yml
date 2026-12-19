@@ -54,21 +54,6 @@ jobs:
           Copy-Item -Path "$asioCommon\*.h", "$asioCommon\*.cpp" -Destination $targetDir -Force
           Remove-Item -Path (Join-Path $env:GITHUB_WORKSPACE "_asiosdk") -Recurse -Force
 
-      - name: Apply PR #55 (disable USB selective suspend by default)
-        if: github.event_name != 'workflow_dispatch' || inputs.apply_idle_fix
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (Select-String -Path "src\uac2-driver\USBAudio2-ACX.inf" -Pattern "WdfDefaultIdleInWorkingState" -Quiet) {
-            Write-Host "PR #55 уже есть в исходниках, пропускаю."
-            exit 0
-          }
-          $patchUrl = "https://github.com/microsoft/low-latency-audio/commit/b264256f71348fe5377a7096cde354517f0f8067.patch"
-          Invoke-WebRequest -Uri $patchUrl -OutFile "_pr55.patch"
-          git apply --check _pr55.patch
-          git apply _pr55.patch
-          Remove-Item _pr55.patch -Force
-          Write-Host "PR #55 накачен."
 
       - name: Unlock low buffer sizes in Control Panel (remove #if _DEBUG)
         shell: pwsh
