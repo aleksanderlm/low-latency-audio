@@ -258,7 +258,7 @@ AudioIsochronousEngine::Initialize()
     ULONG desiredFormat = NS_USBAudio0200::PCM;
     for (ULONG sampleFormat = 0; sampleFormat < toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_LAST_ENTRY); sampleFormat++)
     {
-        if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << sampleFormat)))
+        if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << sampleFormat)))
         {
             RETURN_NTSTATUS_IF_FAILED(USBAudioDataFormat::ConvertFormatToSampleFormat((UACSampleFormat)sampleFormat, desiredFormatType, desiredFormat));
             break;
@@ -623,8 +623,26 @@ void AudioIsochronousEngine::BuildChannelMap()
 {
     PAGED_CODE();
 
-    m_audioStreamPropertySet.AudioProperty.InputAsioChannels = m_audioStreamPropertySet.InputProperty.UsbChannels;
-    m_audioStreamPropertySet.AudioProperty.OutputAsioChannels = m_audioStreamPropertySet.OutputProperty.UsbChannels;
+    //
+    // bNrChannels comes from the device and can be up to 255, but the channel-name arrays hold UAC_MAX_ASIO_CHANNEL entries.
+    //
+    m_audioStreamPropertySet.AudioProperty.InputAsioChannels = min(m_audioStreamPropertySet.InputProperty.UsbChannels, (ULONG)UAC_MAX_ASIO_CHANNEL);
+    m_audioStreamPropertySet.AudioProperty.OutputAsioChannels = min(m_audioStreamPropertySet.OutputProperty.UsbChannels, (ULONG)UAC_MAX_ASIO_CHANNEL);
+
+    if ((m_audioStreamPropertySet.InputProperty.UsbChannels > UAC_MAX_ASIO_CHANNEL) || (m_audioStreamPropertySet.OutputProperty.UsbChannels > UAC_MAX_ASIO_CHANNEL))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "USB channels (in %u, out %u) exceed the ASIO channel limit %u; ASIO channels are limited to %u.", m_audioStreamPropertySet.InputProperty.UsbChannels, m_audioStreamPropertySet.OutputProperty.UsbChannels, UAC_MAX_ASIO_CHANNEL, UAC_MAX_ASIO_CHANNEL);
+    }
+
+    if (!m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
+    {
+        m_audioStreamPropertySet.AudioProperty.InputAsioChannels = 0;
+    }
+
+    if (!m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
+    {
+        m_audioStreamPropertySet.AudioProperty.OutputAsioChannels = 0;
+    }
 
     for (ULONG asioInChannel = 0; asioInChannel < m_audioStreamPropertySet.AudioProperty.InputAsioChannels; asioInChannel++)
     {
@@ -634,14 +652,22 @@ void AudioIsochronousEngine::BuildChannelMap()
 
         if (NT_SUCCESS(status))
         {
-            RtlStringCchCopyW(m_inputAsioChannelName[asioInChannel], UAC_MAX_CHANNEL_NAME_LENGTH, channelName);
+            NTSTATUS copyStatus = RtlStringCchCopyW(m_inputAsioChannelName[asioInChannel], UAC_MAX_CHANNEL_NAME_LENGTH, channelName);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", asioInChannel, copyStatus);
+            }
             WdfObjectDelete(memory);
             memory = nullptr;
             channelName = nullptr;
         }
         else
         {
-            RtlStringCchCopyW(m_inputAsioChannelName[asioInChannel], UAC_MAX_CHANNEL_NAME_LENGTH, m_audioStreamPropertySet.AudioProperty.ProductName);
+            NTSTATUS copyStatus = RtlStringCchCopyW(m_inputAsioChannelName[asioInChannel], UAC_MAX_CHANNEL_NAME_LENGTH, m_audioStreamPropertySet.AudioProperty.ProductName);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", asioInChannel, copyStatus);
+            }
         }
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - in asio channel name [%d] %ws", asioInChannel, m_inputAsioChannelName[asioInChannel]);
     }
@@ -654,14 +680,22 @@ void AudioIsochronousEngine::BuildChannelMap()
 
         if (NT_SUCCESS(status))
         {
-            RtlStringCchCopyW(m_outputAsioChannelName[asioOutChannel], UAC_MAX_CHANNEL_NAME_LENGTH, channelName);
+            NTSTATUS copyStatus = RtlStringCchCopyW(m_outputAsioChannelName[asioOutChannel], UAC_MAX_CHANNEL_NAME_LENGTH, channelName);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", asioOutChannel, copyStatus);
+            }
             WdfObjectDelete(memory);
             memory = nullptr;
             channelName = nullptr;
         }
         else
         {
-            RtlStringCchCopyW(m_outputAsioChannelName[asioOutChannel], UAC_MAX_CHANNEL_NAME_LENGTH, m_audioStreamPropertySet.AudioProperty.ProductName);
+            NTSTATUS copyStatus = RtlStringCchCopyW(m_outputAsioChannelName[asioOutChannel], UAC_MAX_CHANNEL_NAME_LENGTH, m_audioStreamPropertySet.AudioProperty.ProductName);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", asioOutChannel, copyStatus);
+            }
         }
         TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - out asio channel name [%d] %ws", asioOutChannel, m_outputAsioChannelName[asioOutChannel]);
     }
@@ -840,7 +874,11 @@ AudioIsochronousEngine::SetPipeInformation()
                         m_feedbackInterfaceAndPipe.UsbInterface = m_outputInterfaceAndPipe.UsbInterface;
                         m_feedbackInterfaceAndPipe.SelectedAlternateSetting = m_outputInterfaceAndPipe.SelectedAlternateSetting;
                         m_feedbackInterfaceAndPipe.NumberConfiguredPipes = m_outputInterfaceAndPipe.NumberConfiguredPipes;
-                        m_feedbackInterfaceAndPipe.MaximumTransferSize = m_outputInterfaceAndPipe.MaximumTransferSize;
+                        // The feedback buffer is allocated from the feedback endpoint's packet size (see ContiguousMemory::Allocate),
+                        // so its transfer size must not be taken over from the output pipe. With high-bandwidth output endpoints
+                        // (wMaxPacketSize > 1024) the output size exceeds the feedback buffer and the MDL built over it would
+                        // describe memory beyond the allocation.
+                        m_feedbackInterfaceAndPipe.MaximumTransferSize = pipeInfo.MaximumPacketSize * UAC_MAX_CLASSIC_FRAMES_PER_IRP * m_deviceContext->FramesPerMs;
                         m_feedbackInterfaceAndPipe.Pipe = pipe;
                         m_feedbackInterfaceAndPipe.PipeInfo = pipeInfo;
                         PPIPE_CONTEXT pipeContext = GetPipeContext(pipe);
@@ -960,6 +998,12 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
     status = SetPipeInformation();
     RETURN_NTSTATUS_IF_FAILED_MSG(status, "SetPipeInformation failed");
 
+    // The transfer code divides by the block size of each direction it streams.
+    RETURN_NTSTATUS_IF_TRUE_ACTION(((m_inputInterfaceAndPipe.Pipe != nullptr) && (m_audioStreamPropertySet.InputProperty.BytesPerBlock == 0)) ||
+                                       ((m_outputInterfaceAndPipe.Pipe != nullptr) && (m_audioStreamPropertySet.OutputProperty.BytesPerBlock == 0)),
+                                   status = STATUS_INVALID_DEVICE_STATE,
+                                   status);
+
     SELECTED_INTERFACE_AND_PIPE * interfaceAndPipe[] = {
         &m_inputInterfaceAndPipe,
         &m_outputInterfaceAndPipe,
@@ -970,6 +1014,12 @@ NTSTATUS AudioIsochronousEngine::StartIsoStream()
     {
         if (interfaceAndPipe[index]->MaximumTransferSize != 0)
         {
+            if (interfaceAndPipe[index]->Pipe == nullptr)
+            {
+                status = STATUS_INVALID_DEVICE_STATE;
+                TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "Pipe is not set");
+                break;
+            }
             if (m_deviceContext->IsDeviceSuperSpeed && m_deviceContext->SuperSpeedCompatible)
             {
                 status = InitializePipeContextForSuperSpeedDevice(interfaceAndPipe[index]->UsbInterface, interfaceAndPipe[index]->SelectedAlternateSetting, interfaceAndPipe[index]->Pipe);
@@ -1138,6 +1188,16 @@ NTSTATUS AudioIsochronousEngine::StartTransfer(
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "num packets = %u, Classic frames per irp = %u, frames per ms = %u", numIsoPackets, m_audioStreamPropertySet.ClassicFramesPerIrp, m_deviceContext->FramesPerMs);
+
+    // The data buffer MDL is built over maxXferSize bytes, so it must never exceed the memory allocated for this
+    // direction. If the pipe and packet sizes are inconsistent, fail the stream start instead of describing memory
+    // past the end of the buffer.
+    if (maxXferSize > m_contiguousMemory->GetSize(direction))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "maxXferSize %u exceeds buffer size %u (direction %u), stream start rejected", maxXferSize, m_contiguousMemory->GetSize(direction), static_cast<ULONG>(direction));
+        status = STATUS_INVALID_BUFFER_SIZE;
+        goto StartTransfer_Exit;
+    }
 
     TransferObject * transferObject = streamObject->GetTransferObject(index, direction);
     IF_TRUE_ACTION_JUMP(transferObject != nullptr, status = STATUS_INVALID_DEVICE_STATE, StartTransfer_Exit);
@@ -3248,21 +3308,28 @@ AudioIsochronousEngine::IsCurrentDataFormatLocked(
     status = ConvertAudioDataFormat(dataFormat, formatType, format);
     RETURN_NTSTATUS_IF_FAILED(status);
 
+    // The other direction keeps the bit depth nearest its current one, among its own alternate settings.
     if (isInput)
     {
         desiredBytesPerSampleIn = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
         desiredValidBitsPerSampleIn = AcxDataFormatGetValidBitsPerSample(dataFormat);
 
-        status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
-        RETURN_NTSTATUS_IF_FAILED(status);
+        if (m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
+        {
+            status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(false, formatType, format, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
+            RETURN_NTSTATUS_IF_FAILED(status);
+        }
     }
     else
     {
         desiredBytesPerSampleOut = AcxDataFormatGetBitsPerSample(dataFormat) / 8;
         desiredValidBitsPerSampleOut = AcxDataFormatGetValidBitsPerSample(dataFormat);
 
-        status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(isInput, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn);
-        RETURN_NTSTATUS_IF_FAILED(status);
+        if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
+        {
+            status = m_usbAudioStreamInterfaceGroup->GetNearestSupportedValidBitsPerSamples(true, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn);
+            RETURN_NTSTATUS_IF_FAILED(status);
+        }
     }
 
     if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface() && m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface())
@@ -3388,8 +3455,9 @@ AudioIsochronousEngine::StreamSetDataFormat(
         {
             status = STATUS_NOT_SUPPORTED;
         }
-        else
+        else if (isMatched)
         {
+            // The device already runs this format, so the running clients of this direction use it too.
             status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
         }
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
@@ -3402,28 +3470,60 @@ AudioIsochronousEngine::StreamSetDataFormat(
                 StopIsoStream();
             }
         }
-        if (m_rtPacketObject != nullptr)
-        {
-            m_rtPacketObject->Pause();
-        }
-        status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
-        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
+        // Switch the direction's packet format only now. Until the isochronous stream stopped, the mixing
+        // threads were copying the running clients' packets with the previous format.
+        status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
         if (NT_SUCCESS(status))
         {
-            if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
-            {
-                StartIsoStream();
-            }
+            status = ActivateAudioInterface(AcxDataFormatGetSampleRate(dataFormat), formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
         }
 
-        status = GetCurrentDataFormat(true, inputDataFormatAfterChange);
+        // Compare the formats the device has now with the previous ones. A change that failed before it
+        // committed anything leaves both as they were. One that failed after committing, for example when
+        // an alternate setting can't be selected, can leave a direction changed.
+        NTSTATUS formatStatus = GetCurrentDataFormat(true, inputDataFormatAfterChange);
+        if (NT_SUCCESS(formatStatus))
+        {
+            formatStatus = GetCurrentDataFormat(false, outputDataFormatAfterChange);
+        }
+        auto isChanged = [](ACXDATAFORMAT before, ACXDATAFORMAT after) -> bool {
+            return (before != nullptr) && (after != nullptr) && !AcxDataFormatIsEqual(before, after);
+        };
+        const bool inputChanged = !NT_SUCCESS(formatStatus) || isChanged(inputDataFormatBeforeChange, inputDataFormatAfterChange);
+        const bool outputChanged = !NT_SUCCESS(formatStatus) || isChanged(outputDataFormatBeforeChange, outputDataFormatAfterChange);
+
+        // The clients of a direction whose format changed stay silent until they run again with the new
+        // format. If the change succeeded, they're told about it below. The clients of the other direction
+        // keep running. The mixing threads that copy their packets stopped with the isochronous stream, so
+        // nothing copies until it restarts.
+        m_rtPacketObject->Pause(inputChanged, outputChanged);
+
+        // If the formats couldn't be read, take the requesting direction as unchanged, which is what a failed
+        // activation leaves unless it failed after committing. Restoring its previous packet format is safe
+        // either way: a paused client only runs again if StreamRun finds its format is the device's.
+        const bool requestingDirectionChanged = NT_SUCCESS(formatStatus) && (isInput ? inputChanged : outputChanged);
+        ACXDATAFORMAT previousDataFormat = isInput ? inputDataFormatBeforeChange : outputDataFormatBeforeChange;
+        if (!NT_SUCCESS(status) && (previousDataFormat != nullptr) && !requestingDirectionChanged)
+        {
+            // The requesting direction keeps its previous format, so the clients running with it keep copying with it.
+            NTSTATUS restoreStatus = m_rtPacketObject->SetDataFormat(isInput, previousDataFormat);
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, " - format change failed %!STATUS!, restored the previous packet format %!STATUS!", status, restoreStatus);
+        }
+        if (NT_SUCCESS(status))
+        {
+            status = formatStatus;
+        }
+
+        // Restart the streams that were running, with the new settings, or with the previous
+        // ones if the change failed, so a refused format doesn't stop the other clients.
+        if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
+        {
+            StartIsoStream();
+        }
         IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
 
-        status = GetCurrentDataFormat(false, outputDataFormatAfterChange);
-        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
-
-        if ((m_renderCircuit != nullptr) && (outputDataFormatBeforeChange != nullptr) && (outputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(outputDataFormatBeforeChange, outputDataFormatAfterChange))
+        if ((m_renderCircuit != nullptr) && outputChanged)
         {
             for (ULONG renderDeviceIndex = 0; renderDeviceIndex < m_numOfOutputDevices; renderDeviceIndex++)
             {
@@ -3439,7 +3539,7 @@ AudioIsochronousEngine::StreamSetDataFormat(
                 }
             }
         }
-        if ((m_captureCircuit != nullptr) && (inputDataFormatBeforeChange != nullptr) && (inputDataFormatAfterChange != nullptr) && !AcxDataFormatIsEqual(inputDataFormatBeforeChange, inputDataFormatAfterChange))
+        if ((m_captureCircuit != nullptr) && inputChanged)
         {
             for (ULONG captureDeviceIndex = 0; captureDeviceIndex < m_numOfInputDevices; captureDeviceIndex++)
             {
@@ -3545,6 +3645,15 @@ AudioIsochronousEngine::StreamRun(
     status = IsCurrentDataFormatLocked(isInput, dataFormat, isMatched, formatType, format, desiredBytesPerSampleIn, desiredValidBitsPerSampleIn, desiredBytesPerSampleOut, desiredValidBitsPerSampleOut);
     IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
     IF_TRUE_ACTION_JUMP(!isMatched, status = STATUS_INVALID_DEVICE_STATE, Exit_BeforeWaitLockRelease);
+
+    // The client's format is the device's format, so make it this direction's packet format before the
+    // client's packets are copied again. A format change that failed while the client was paused may have
+    // left a different one.
+    if (m_rtPacketObject != nullptr)
+    {
+        status = m_rtPacketObject->SetDataFormat(isInput, dataFormat);
+        IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
+    }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_MULTICLIENT, " - start counter asio %ld, start counter acx audio %ld, start counter iso stream %ld", m_startCounterAsio, m_startCounterWdmAudio, m_startCounterIsoStream);
     if ((m_startCounterAsio == 0) && (m_startCounterWdmAudio == 0))
@@ -3798,10 +3907,30 @@ AudioIsochronousEngine::GetChannelInfo(
 {
     NTSTATUS status = STATUS_SUCCESS;
 
+    static_assert((static_cast<ULONGLONG>(offsetof(UAC_GET_CHANNEL_INFO_CONTEXT, Channel)) + (static_cast<ULONGLONG>(sizeof(UAC_CHANNEL_INFO)) * (UAC_MAX_ASIO_CHANNEL * 2))) <= MAXULONG, "UAC_GET_CHANNEL_INFO_CONTEXT size overflows ULONG");
+
+    static_assert(RTL_NUMBER_OF_FIELD(UAC_CHANNEL_INFO, Name) == UAC_MAX_CHANNEL_NAME_LENGTH, "UAC_CHANNEL_INFO::Name length mismatch");
+
     PAGED_CODE();
 
-    ULONG numChannels = m_audioStreamPropertySet.AudioProperty.InputAsioChannels + m_audioStreamPropertySet.AudioProperty.OutputAsioChannels;
-    minValueSize = offsetof(UAC_GET_CHANNEL_INFO_CONTEXT, Channel) + (sizeof(UAC_CHANNEL_INFO) * numChannels);
+    const bool  hasInput = m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface();
+    const bool  hasOutput = m_usbAudioStreamInterfaceGroup->HasOutputIsochronousInterface();
+    const ULONG inputAsioChannels = hasInput ? m_audioStreamPropertySet.AudioProperty.InputAsioChannels : 0;
+    const ULONG outputAsioChannels = hasOutput ? m_audioStreamPropertySet.AudioProperty.OutputAsioChannels : 0;
+
+    minValueSize = 0;
+
+    if ((inputAsioChannels > UAC_MAX_ASIO_CHANNEL) || (outputAsioChannels > UAC_MAX_ASIO_CHANNEL))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! invalid channel count. input %u, output %u, max %u", inputAsioChannels, outputAsioChannels, UAC_MAX_ASIO_CHANNEL);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    const ULONG numChannels = inputAsioChannels + outputAsioChannels;
+
+    ASSERT(numChannels <= (UAC_MAX_ASIO_CHANNEL * 2));
+
+    minValueSize = static_cast<ULONG>(offsetof(UAC_GET_CHANNEL_INFO_CONTEXT, Channel) + (sizeof(UAC_CHANNEL_INFO) * numChannels));
 
     if (contextSize == 0)
     {
@@ -3809,28 +3938,27 @@ AudioIsochronousEngine::GetChannelInfo(
     }
     else if (contextSize < minValueSize)
     {
-        minValueSize = 0;
         status = STATUS_BUFFER_TOO_SMALL;
     }
     else
     {
+        RtlZeroMemory(channelInfo, minValueSize);
         channelInfo->NumChannels = numChannels;
-        BOOL  input = m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface() ? TRUE : FALSE;
-        ULONG asioCh = 0;
         for (ULONG i = 0; i < numChannels; ++i)
         {
-            RtlStringCchCopyW(channelInfo->Channel[i].Name, UAC_MAX_CHANNEL_NAME_LENGTH, input ? m_inputAsioChannelName[asioCh] : m_outputAsioChannelName[asioCh]);
+            const BOOL  input = (i < inputAsioChannels) ? TRUE : FALSE;
+            const ULONG asioCh = input ? i : (i - inputAsioChannels);
+
+            NTSTATUS copyStatus = RtlStringCchCopyW(channelInfo->Channel[i].Name, UAC_MAX_CHANNEL_NAME_LENGTH, input ? m_inputAsioChannelName[asioCh] : m_outputAsioChannelName[asioCh]);
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! channel name [%u] truncated %!STATUS!", i, copyStatus);
+            }
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - channel info. channel name [%d] %ws", i, channelInfo->Channel[i].Name);
             channelInfo->Channel[i].Index = asioCh;
             channelInfo->Channel[i].IsInput = input;
             channelInfo->Channel[i].IsActive = 0;     // not used
             channelInfo->Channel[i].ChannelGroup = 0; // not used
-            ++asioCh;
-            if (input && asioCh >= m_audioStreamPropertySet.AudioProperty.InputAsioChannels)
-            {
-                input = FALSE;
-                asioCh = 0;
-            }
         }
         status = STATUS_SUCCESS;
     }
@@ -3847,10 +3975,12 @@ NTSTATUS AudioIsochronousEngine::GetClockInfo(
 {
     NTSTATUS status = STATUS_SUCCESS;
 
+    static_assert(RTL_NUMBER_OF_FIELD(UAC_CLOCK_INFO, Name) == UAC_MAX_CLOCK_SOURCE_NAME_LENGTH, "UAC_CLOCK_INFO::Name length mismatch");
+
     PAGED_CODE();
 
     ULONG numClockSources = 1;
-    minValueSize = offsetof(UAC_GET_CLOCK_INFO_CONTEXT, ClockSource) + (sizeof(UAC_CLOCK_INFO) * numClockSources);
+    minValueSize = static_cast<ULONG>(offsetof(UAC_GET_CLOCK_INFO_CONTEXT, ClockSource) + (sizeof(UAC_CLOCK_INFO) * numClockSources));
 
     if (contextSize == 0)
     {
@@ -3858,11 +3988,11 @@ NTSTATUS AudioIsochronousEngine::GetClockInfo(
     }
     else if (contextSize < minValueSize)
     {
-        minValueSize = 0;
         status = STATUS_BUFFER_TOO_SMALL;
     }
     else
     {
+        RtlZeroMemory(clockInfo, minValueSize);
         clockInfo->NumClockSource = numClockSources;
         for (ULONG i = 0; i < numClockSources; ++i)
         {
@@ -3871,7 +4001,11 @@ NTSTATUS AudioIsochronousEngine::GetClockInfo(
             clockInfo->ClockSource[i].AssociatedGroup = 0;   // not used
             clockInfo->ClockSource[i].IsCurrentSource = 1;
             clockInfo->ClockSource[i].IsLocked = 0;          // not used
-            RtlStringCchCopyW(clockInfo->ClockSource[i].Name, UAC_MAX_CLOCK_SOURCE_NAME_LENGTH, L"Internal");
+            NTSTATUS copyStatus = RtlStringCchCopyW(clockInfo->ClockSource[i].Name, UAC_MAX_CLOCK_SOURCE_NAME_LENGTH, L"Internal");
+            if (!NT_SUCCESS(copyStatus))
+            {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! clock source name [%u] truncated %!STATUS!", i, copyStatus);
+            }
         }
         status = STATUS_SUCCESS;
     }
@@ -3903,7 +4037,10 @@ NTSTATUS AudioIsochronousEngine::SetSampleFormat(
 
     PAGED_CODE();
 
-    if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(sampleFormat))) == 0)
+    AcquireStreamWaitLock();
+
+    if ((toULong(sampleFormat) >= toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_LAST_ENTRY)) ||
+        ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(sampleFormat))) == 0))
     {
         status = STATUS_INVALID_PARAMETER;
     }
@@ -3916,8 +4053,11 @@ NTSTATUS AudioIsochronousEngine::SetSampleFormat(
         ULONG formatType = 0;
         ULONG format = 0;
 
-        AcquireStreamWaitLock();
-
+        //
+        // The ISO stream is intentionally not restarted here.
+        // The caller must call ChangeSampleRate() right after SetSampleFormat(),
+        // and ChangeSampleRate() restarts the stream.
+        //
         StopIsoStream();
         m_audioStreamPropertySet.DesiredSampleFormat = sampleFormat;
         status = USBAudioDataFormat::ConvertFormatToSampleFormat(sampleFormat, formatType, format);
@@ -3925,9 +4065,9 @@ NTSTATUS AudioIsochronousEngine::SetSampleFormat(
         {
             status = ActivateAudioInterface(m_audioStreamPropertySet.AudioProperty.SampleRate, formatType, format, m_audioStreamPropertySet.InputProperty.BytesPerSample, m_audioStreamPropertySet.InputProperty.ValidBitsPerSample, m_audioStreamPropertySet.OutputProperty.BytesPerSample, m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample);
         }
-        ReleaseStreamWaitLock();
-        status = STATUS_SUCCESS;
     }
+    ReleaseStreamWaitLock();
+
     return status;
 }
 
@@ -3993,6 +4133,11 @@ NTSTATUS AudioIsochronousEngine::ChangeSampleRate(
         status = ActivateAudioInterface(desiredSampleRate, desiredFormatType, desiredFormat, m_audioStreamPropertySet.InputProperty.BytesPerSample, m_audioStreamPropertySet.InputProperty.ValidBitsPerSample, m_audioStreamPropertySet.OutputProperty.BytesPerSample, m_audioStreamPropertySet.OutputProperty.ValidBitsPerSample);
         if (NT_SUCCESS(status))
         {
+            if ((m_asioOwner != nullptr) && (m_asioBufferObject != nullptr))
+            {
+                m_asioBufferObject->SetRecDeviceStatus(DeviceStatuses::SampleRateChanged);
+            }
+
             if ((m_startCounterAsio != 0) || (m_startCounterWdmAudio != 0))
             {
                 StartIsoStream();
@@ -4038,6 +4183,8 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
     PAGED_CODE();
 
     KeQuerySystemTime(&systemTime);
+
+    AcquireStreamWaitLock();
     if (m_asioOwner != nullptr || systemTime.QuadPart < m_deviceContext->ResetEnableTime.QuadPart) //
     {
         status = STATUS_ACCESS_DENIED;
@@ -4073,8 +4220,6 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
             }
         });
 
-        AcquireStreamWaitLock();
-
         if (m_usbAudioStreamInterfaceGroup->HasInputIsochronousInterface())
         {
             status = GetCurrentDataFormat(true, inputDataFormatBeforeChange);
@@ -4094,13 +4239,13 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
             IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
         }
 
-        if (m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT)))
+        if (m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT)))
         {
             m_audioStreamPropertySet.SampleFormatBackup = m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat;
             desiredFormatType = NS_USBAudio0200::FORMAT_TYPE_I;
             desiredFormat = NS_USBAudio0200::IEEE_FLOAT;
         }
-        else if (m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_PCM)))
+        else if (m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_PCM)))
         {
             m_audioStreamPropertySet.SampleFormatBackup = m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat;
             desiredFormatType = NS_USBAudio0200::FORMAT_TYPE_I;
@@ -4153,9 +4298,9 @@ NTSTATUS AudioIsochronousEngine::GetAsioOwnership(
             status = NotifyAllPinsDataFormatChange(true, inputDataFormatBeforeChange, inputDataFormatAfterChange);
             IF_FAILED_JUMP(status, Exit_BeforeWaitLockRelease);
         }
-    Exit_BeforeWaitLockRelease:
-        ReleaseStreamWaitLock();
     }
+Exit_BeforeWaitLockRelease:
+    ReleaseStreamWaitLock();
     return status;
 }
 
@@ -4255,6 +4400,7 @@ PAGED_CODE_SEG
 _Use_decl_annotations_
 NTSTATUS AudioIsochronousEngine::SetAsioBuffer(
     WDFFILEOBJECT fileObject,
+    bool          is32bitProcess,
     ULONG         recBufferLength,
     PBYTE         recBuffer,
     ULONG         recBufferOffset,
@@ -4268,6 +4414,7 @@ NTSTATUS AudioIsochronousEngine::SetAsioBuffer(
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
+    AcquireStreamWaitLock();
     AcquireAsioWaitLock();
 
     IF_TRUE_ACTION_JUMP(m_asioOwner == nullptr, status = STATUS_INVALID_DEVICE_STATE;, Exit_BeforeWaitLockRelease);
@@ -4277,7 +4424,7 @@ NTSTATUS AudioIsochronousEngine::SetAsioBuffer(
     m_asioBufferObject = AsioBufferObject::Create(m_deviceContext, this);
     IF_TRUE_ACTION_JUMP(m_asioBufferObject == nullptr, status = STATUS_INSUFFICIENT_RESOURCES, Exit_BeforeWaitLockRelease);
 
-    status = m_asioBufferObject->SetBuffer(recBufferLength, recBuffer, recBufferOffset, playBufferLength, playBuffer, playBufferOffset);
+    status = m_asioBufferObject->SetBuffer(is32bitProcess, recBufferLength, recBuffer, recBufferOffset, playBufferLength, playBuffer, playBufferOffset);
 
 Exit_BeforeWaitLockRelease:
     if (!NT_SUCCESS(status) && (m_asioBufferObject != nullptr))
@@ -4287,6 +4434,7 @@ Exit_BeforeWaitLockRelease:
     }
 
     ReleaseAsioWaitLock();
+    ReleaseStreamWaitLock();
 
     return status;
 }
@@ -4301,6 +4449,7 @@ NTSTATUS AudioIsochronousEngine::UnsetAsioBuffer(
 
     PAGED_CODE();
 
+    AcquireStreamWaitLock();
     AcquireAsioWaitLock();
     IF_TRUE_ACTION_JUMP(m_asioOwner == nullptr, status = STATUS_INVALID_DEVICE_STATE;, Exit_BeforeWaitLockRelease);
     IF_TRUE_ACTION_JUMP(m_asioOwner != fileObject, status = STATUS_ACCESS_DENIED;, Exit_BeforeWaitLockRelease);
@@ -4318,6 +4467,7 @@ NTSTATUS AudioIsochronousEngine::UnsetAsioBuffer(
 
 Exit_BeforeWaitLockRelease:
     ReleaseAsioWaitLock();
+    ReleaseStreamWaitLock();
 
     return status;
 }
@@ -4354,7 +4504,7 @@ NTSTATUS AudioIsochronousEngine::ReleaseAsioOwnership(
         //
         // Ownership is released before restoring the audio interface state. Subsequent restoration failures do not transfer ownership back to the previous file object.
         //
-        if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1 << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT))) && (m_audioStreamPropertySet.SampleFormatBackup != m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat))
+        if ((m_audioStreamPropertySet.AudioProperty.SupportedSampleFormats & (1UL << toULong(UACSampleFormat::UAC_SAMPLE_FORMAT_IEEE_FLOAT))) && (m_audioStreamPropertySet.SampleFormatBackup != m_audioStreamPropertySet.AudioProperty.CurrentSampleFormat))
         {
             ULONG         desiredFormatType = NS_USBAudio0200::FORMAT_TYPE_I;
             ULONG         desiredFormat = NS_USBAudio0200::PCM;
