@@ -450,8 +450,9 @@ class AudioIsochronousEngine
     PAGED_CODE_SEG
     NTSTATUS
     StreamReleaseHardware(
-        _In_ bool  isInput,
-        _In_ ULONG deviceIndex
+        _In_ bool            isInput,
+        _In_ ULONG           deviceIndex,
+        _In_ CStreamEngine * streamEngine
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
@@ -479,8 +480,9 @@ class AudioIsochronousEngine
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     void StreamUnsetRtPackets(
-        _In_ bool  isInput,
-        _In_ ULONG deviceIndex
+        _In_ bool    isInput,
+        _In_ ULONG   deviceIndex,
+        _In_ PVOID * packets
     );
 
     __drv_maxIRQL(PASSIVE_LEVEL)
@@ -959,6 +961,24 @@ class AudioIsochronousEngine
         _Out_ PUSB_SUPERSPEED_ENDPOINT_COMPANION_DESCRIPTOR * endpointCompanionDescriptor
     );
 
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    _Requires_lock_held_(m_streamWaitLock)
+    NTSTATUS ReleaseAsioResources();
+
+    __drv_maxIRQL(PASSIVE_LEVEL)
+    PAGED_CODE_SEG
+    _Requires_lock_held_(m_streamWaitLock)
+    _Success_(NT_SUCCESS(return))
+    NTSTATUS ActivateAudioInterfaceWithStreamStopped(
+        _In_ ULONG desiredSampleRate,
+        _In_ ULONG desiredFormatType,
+        _In_ ULONG desiredFormat,
+        _In_ ULONG desiredBytesPerSampleIn,
+        _In_ ULONG desiredValidBitsPerSampleIn,
+        _In_ ULONG desiredBytesPerSampleOut,
+        _In_ ULONG desiredValidBitsPerSampleOut
+    );
     __drv_maxIRQL(PASSIVE_LEVEL)
     PAGED_CODE_SEG
     NTSTATUS NotifyAllPinsDataFormatChange(

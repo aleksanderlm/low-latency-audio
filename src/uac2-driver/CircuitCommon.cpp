@@ -262,7 +262,8 @@ Return Value:
     RETURN_NTSTATUS_IF_FAILED(pinContext->AudioIsochronousEngine->GetChannelName(pinContext->ChannelNames, pinContext->Channel, memory, channelName));
     RtlInitUnicodeString(&retrievedName, channelName);
 
-    *Name = retrievedName;
+    // ACX owns Name->Buffer (MAX_PATH WCHARs), so copy into it before the name memory is freed.
+    status = RtlUnicodeStringCopy(Name, &retrievedName);
 
     WdfObjectDelete(memory);
     memory = nullptr;
@@ -1337,6 +1338,8 @@ _Use_decl_annotations_
 PAGED_CODE_SEG
 NTSTATUS
 Codec_AllocateSupportedFormats(
+    AudioIsochronousEngine *    AudioIsochronousEngine,
+    bool                        IsInput,
     WDFDEVICE                   Device,
     ACXPIN                      Pin,
     ACXCIRCUIT                  Circuit,
@@ -1347,11 +1350,16 @@ Codec_AllocateSupportedFormats(
 {
     NTSTATUS                            status = STATUS_SUCCESS;
     ACXDATAFORMAT                       acxDataFormat{};
+    ACXDATAFORMAT                       currentDataFormat = nullptr;
     ACXDATAFORMATLIST                   formatList;
     KSDATAFORMAT_WAVEFORMATEXTENSIBLE * ksDataFormatWaveFormatExtensible = nullptr;
     WDFMEMORY                           ksDataFormatWaveFormatExtensibleMemory = nullptr;
 
     PAGED_CODE();
+
+    // The format the device runs at while the pin is created. It becomes the pin's default format below.
+    const AUDIO_STREAM_PROPERTY_SET & audioStreamPropertySet = AudioIsochronousEngine->GetAudioStreamPropertySet();
+    const AUDIO_PROPERTY &            currentProperty = IsInput ? audioStreamPropertySet.InputProperty : audioStreamPropertySet.OutputProperty;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_CIRCUIT, "%!FUNC! Entry");
 
@@ -1415,6 +1423,16 @@ Codec_AllocateSupportedFormats(
                     // The driver uses this DDI to add data formats to the raw
                     // processing mode list associated with the current circuit.
                     RETURN_NTSTATUS_IF_FAILED(AcxDataFormatListAddDataFormat(formatList, acxDataFormat));
+
+                    if ((currentDataFormat == nullptr) &&
+                        (sampleRate == audioStreamPropertySet.AudioProperty.SampleRate) &&
+                        (bytesPerSample == currentProperty.BytesPerSample) &&
+                        (validBits == currentProperty.ValidBitsPerSample) &&
+                        (UsbAudioDataFormatManager->GetFormatType(formatIndex) == currentProperty.FormatType) &&
+                        (UsbAudioDataFormatManager->GetFormat(formatIndex) == currentProperty.Format))
+                    {
+                        currentDataFormat = acxDataFormat;
+                    }
                 }
                 else if (status != STATUS_NOT_SUPPORTED)
                 {
@@ -1429,6 +1447,21 @@ Codec_AllocateSupportedFormats(
                 ksDataFormatWaveFormatExtensible = nullptr;
             }
         }
+    }
+
+    // ACX makes the first format in the list the default, which is the lowest sample rate.
+    // Windows uses the default format for new endpoints, so set it to the format the device is running at.
+    if (currentDataFormat != nullptr)
+    {
+        NTSTATUS assignStatus = AcxDataFormatListAssignDefaultDataFormat(formatList, currentDataFormat);
+        if (!NT_SUCCESS(assignStatus))
+        {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_CIRCUIT, "%!FUNC! AcxDataFormatListAssignDefaultDataFormat failed, %!STATUS!", assignStatus);
+        }
+    }
+    else
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_CIRCUIT, "%!FUNC! no supported format matches the current sample rate %u", audioStreamPropertySet.AudioProperty.SampleRate);
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_CIRCUIT, "%!FUNC! Exit");
@@ -1498,6 +1531,8 @@ NTSTATUS Codec_CreateRenderPin(
     ACX_PIN_CONFIG_INIT(&pinCfg);
     pinCfg.Id = Id;
     pinCfg.Type = AcxPinTypeSink;
+    // The driver keeps one stream per endpoint, so the audio engine must reuse the open stream instead of adding one.
+    pinCfg.MaxStreams = 1;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &KSCATEGORY_AUDIO;
 
@@ -1639,6 +1674,8 @@ NTSTATUS Codec_CreateCaptureStreamingPin(
     ACX_PIN_CONFIG_INIT(&pinCfg);
     pinCfg.Id = Id;
     pinCfg.Type = AcxPinTypeSource;
+    // The driver keeps one stream per endpoint, so the audio engine must reuse the open stream instead of adding one.
+    pinCfg.MaxStreams = 1;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &KSCATEGORY_AUDIO;
 
@@ -1770,6 +1807,8 @@ NTSTATUS Codec_CreateRenderHostPin(
     ACX_PIN_CONFIG_INIT(&pinCfg);
     pinCfg.Id = PinID;
     pinCfg.Type = AcxPinTypeSink;
+    // The driver keeps one stream per endpoint, so the audio engine must reuse the open stream instead of adding one.
+    pinCfg.MaxStreams = 1;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &KSCATEGORY_AUDIO;
 
@@ -1800,7 +1839,7 @@ NTSTATUS Codec_CreateRenderHostPin(
 
     if (AudioIsochronousEngine->HasOutputIsochronousInterface())
     {
-        RETURN_NTSTATUS_IF_FAILED(Codec_AllocateSupportedFormats(Device, pin, Circuit, SupportedSampleRate, numOfChannels, usbAudioDataFormatManager));
+        RETURN_NTSTATUS_IF_FAILED(Codec_AllocateSupportedFormats(AudioIsochronousEngine, false, Device, pin, Circuit, SupportedSampleRate, numOfChannels, usbAudioDataFormatManager));
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_CIRCUIT, "%!FUNC! Exit");
@@ -1946,6 +1985,8 @@ NTSTATUS Codec_CreateCaptureHostPin(
     ACX_PIN_CONFIG_INIT(&pinCfg);
     pinCfg.Id = PinID;
     pinCfg.Type = AcxPinTypeSource;
+    // The driver keeps one stream per endpoint, so the audio engine must reuse the open stream instead of adding one.
+    pinCfg.MaxStreams = 1;
     pinCfg.Communication = AcxPinCommunicationSink;
     pinCfg.Category = &KSCATEGORY_AUDIO;
 
@@ -1973,7 +2014,7 @@ NTSTATUS Codec_CreateCaptureHostPin(
 
     RETURN_NTSTATUS_IF_FAILED(AllocateElementContext((ACXELEMENT)Pin, AudioNodeKind::CaptureHostPin, UnitID, PinID));
 
-    RETURN_NTSTATUS_IF_FAILED(Codec_AllocateSupportedFormats(Device, pin, Circuit, SupportedSampleRate, numOfChannels, usbAudioDataFormatManager));
+    RETURN_NTSTATUS_IF_FAILED(Codec_AllocateSupportedFormats(AudioIsochronousEngine, true, Device, pin, Circuit, SupportedSampleRate, numOfChannels, usbAudioDataFormatManager));
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_CIRCUIT, "%!FUNC! Exit");
 

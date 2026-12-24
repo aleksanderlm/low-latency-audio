@@ -414,7 +414,11 @@ ASIOError CUSBAsio::start()
 
         m_isStarted = true;
 
-        ThreadStart(); // activate 'hardware'
+        if (!ThreadStart())
+        {
+            m_isStarted = false;
+            return ASE_HWMalfunction;
+        }
 
         return ASE_OK;
     }
@@ -1867,9 +1871,9 @@ unsigned int __stdcall CUSBAsio::AsioResetThread(void * param)
                     oldSampleRate = self->m_nextSampleRate;
                 }
             }
-            if (self->m_isSupportDropoutDetection && self->m_isRequireReportDropout)
+            if (InterlockedExchange(&self->m_isRequireReportDropout, FALSE) && self->m_isSupportDropoutDetection)
             {
-                self->m_isRequireReportDropout = false;
+                auto lockClient = self->m_clientInfoCS.lock();
                 if (self->m_callbacks != nullptr && self->m_callbacks->asioMessage != nullptr)
                 {
                     info_print_(_T("AsioResetThread: dropout detect callback.\n"));
@@ -1905,16 +1909,27 @@ unsigned int __stdcall CUSBAsio::AsioResetThread(void * param)
     return 0;
 }
 
-void CUSBAsio::ThreadStart()
+bool CUSBAsio::ThreadStart()
 {
     ResetEvent(m_stopEvent);
+    // A notification the kernel driver sent after the previous worker stopped belongs to the old session.
+    if (m_notificationEvent != nullptr)
+    {
+        ResetEvent(m_notificationEvent);
+    }
     auto beginThreadResult = _beginthreadex(nullptr, 0, WorkerThread, this, 0, nullptr);
     m_workerThread = (HANDLE)beginThreadResult;
-    if ((beginThreadResult > 0) && (m_threadPriority == -2))
+    if (m_workerThread == nullptr)
+    {
+        _tcscpy_s(m_errorMessage, ERROR_MESSAGE_LENGTH, _T("Could not create the ASIO audio thread."));
+        return false;
+    }
+    if (m_threadPriority == -2)
     {
         SetThreadPriority(m_workerThread, THREAD_PRIORITY_TIME_CRITICAL);
         info_print_(_T("call SetThreadPriority %d.\n"), THREAD_PRIORITY_TIME_CRITICAL);
     }
+    return true;
 }
 
 void CUSBAsio::ThreadStop()
@@ -1947,6 +1962,17 @@ void CUSBAsio::ThreadStop()
         }
     }
     m_workerThread = nullptr;
+}
+
+// One buffer period in whole milliseconds, never less than 1 ms.
+DWORD CUSBAsio::GetBlockPeriodMs() const
+{
+    if ((m_blockFrames <= 0) || (m_audioProperty.SampleRate == 0))
+    {
+        return 1;
+    }
+    ULONGLONG periodMs = (ULONGLONG)m_blockFrames * 1000 / m_audioProperty.SampleRate;
+    return (periodMs == 0) ? 1 : (DWORD)periodMs;
 }
 
 _Use_decl_annotations_
@@ -1998,7 +2024,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
 
     self->BufferSwitch();
 
-    Sleep(self->m_blockFrames / 1000 / self->m_audioProperty.SampleRate);
+    Sleep(self->GetBlockPeriodMs());
 
     self->BufferSwitch();
 
@@ -2038,8 +2064,6 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
             if ((curHdr.DeviceStatus & toInt(DeviceStatuses::OverloadDetected)) != 0)
             {
                 info_print_(_T("overload detected.\n"));
-                self->m_isRequireReportDropout = true;
-                setAsioResetEvent = true;
                 recHdr->DeviceStatus &= ~((ULONG)toInt(DeviceStatuses::OverloadDetected));
             }
             if ((curHdr.DeviceStatus & toInt(DeviceStatuses::LatencyChanged)) != 0)
@@ -2069,9 +2093,18 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
             {
                 LONG positionDiff = (LONG)(curHdr.RecBufferPosition - prevHdr.RecBufferPosition);
                 LONG iteration = positionDiff / self->m_blockFrames;
+                // A scheduling gap alone is an overload, not a request to reopen the device.
+                const bool skipped = iteration > 3 &&
+                                     !(curHdr.DeviceStatus & toInt(DeviceStatuses::ResetRequired)) &&
+                                     curHdr.CurrentSampleRate == (ULONG)self->m_sampleRate;
+                if (self->m_isSupportDropoutDetection &&
+                    (skipped || (curHdr.DeviceStatus & toInt(DeviceStatuses::OverloadDetected))))
+                {
+                    InterlockedExchange(&self->m_isRequireReportDropout, TRUE);
+                    setAsioResetEvent = true;
+                }
                 if (iteration > 3)
                 {
-                    SetEvent(self->m_asioResetEvent);
                     iteration %= 2;
                 }
                 while (iteration > 0)
@@ -2156,7 +2189,7 @@ unsigned int __stdcall CUSBAsio::WorkerThread(void * param)
                 error_print_(_T("cur  hdr PC%7u PB%7u RC%7u RB%7u\n"), recHdr->PlayCurrentPosition, recHdr->PlayBufferPosition, recHdr->RecCurrentPosition, recHdr->RecBufferPosition);
                 self->m_isRequireAsioReset = true;
                 setAsioResetEvent = true;
-                timeout = self->m_blockFrames / 1000 / self->m_audioProperty.SampleRate;
+                timeout = self->GetBlockPeriodMs();
             }
             self->BufferSwitch();
             break;

@@ -410,6 +410,12 @@ RtPacketObject::SetRtPackets(
     rtPacketInfo[deviceIndex].UsbChannel = channel;
     rtPacketInfo[deviceIndex].Channels = numOfChannelsPerDevice;
 
+    // The new owner starts from the first packet. This is done here, once the slot is claimed, and not
+    // when a stream is created, so that a stream created while another one holds the slot can't move
+    // the running stream's packet position.
+    ResetInternal(isInput, deviceIndex);
+    ResetCurrentPacket(isInput, deviceIndex);
+
     WdfWaitLockRelease(m_rtPacketLock);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit %!STATUS!", status);
@@ -420,8 +426,9 @@ RtPacketObject::SetRtPackets(
 _Use_decl_annotations_
 PAGED_CODE_SEG
 void RtPacketObject::UnsetRtPackets(
-    bool  isInput,
-    ULONG deviceIndex
+    bool    isInput,
+    ULONG   deviceIndex,
+    PVOID * rtPackets
 )
 {
     RT_PACKET_INFO * rtPacketInfo = nullptr;
@@ -442,10 +449,15 @@ void RtPacketObject::UnsetRtPackets(
 
     if (deviceIndex < numOfDevices)
     {
+        // Clear the slot only if it holds this stream's packets. A stream whose registration failed,
+        // because another stream already holds the slot, must not detach that stream's packets.
         WdfWaitLockAcquire(m_rtPacketLock, nullptr);
-        rtPacketInfo[deviceIndex].RtPackets = nullptr;
-        rtPacketInfo[deviceIndex].RtPacketsCount = 0;
-        rtPacketInfo[deviceIndex].RtPacketSize = 0;
+        if (rtPacketInfo[deviceIndex].RtPackets == rtPackets)
+        {
+            rtPacketInfo[deviceIndex].RtPackets = nullptr;
+            rtPacketInfo[deviceIndex].RtPacketsCount = 0;
+            rtPacketInfo[deviceIndex].RtPacketSize = 0;
+        }
         WdfWaitLockRelease(m_rtPacketLock);
     }
 }
@@ -500,8 +512,14 @@ RtPacketObject::CopyFromRtPacketToOutputData(
     IF_TRUE_ACTION_JUMP((rtPacketInfo->RtPackets == nullptr) || (rtPacketInfo->RtPacketsCount == 0), status = STATUS_SUCCESS, CopyFromRtPacketToOutputData_Exit);
     IF_TRUE_ACTION_JUMP(rtPacketInfo->RtPacketSize == 0, status = STATUS_UNSUCCESSFUL, CopyFromRtPacketToOutputData_Exit);
     IF_TRUE_ACTION_JUMP(rtPacketInfo->Pause, status = STATUS_SUCCESS, CopyFromRtPacketToOutputData_Exit);
+    IF_TRUE_ACTION_JUMP((usbBytesPerSample * usbChannels) == 0, status = STATUS_UNSUCCESSFUL, CopyFromRtPacketToOutputData_Exit);
 
     bool fedRtPacket = false;
+
+    //
+    // Every channel advances by the same number of whole USB frames, so RtPacketPosition stays frame aligned.
+    //
+    ULONG frames = length / (usbBytesPerSample * usbChannels);
 
     switch (m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.CurrentSampleFormat)
     {
@@ -517,12 +535,14 @@ RtPacketObject::CopyFromRtPacketToOutputData(
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - acxCh, rtPacketIndex, srcIndexInRtPacket, %u, %u, %u", acxCh, rtPacketIndex, srcIndexInRtPacket);
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - dstData, buffer, length = %p, %p, %u", dstData, buffer, length);
 
-            for (ULONG dstIndex = (acxCh + rtPacketInfo->UsbChannel) * usbBytesPerSample; dstIndex < length;)
+            ULONG dstIndex = (acxCh + rtPacketInfo->UsbChannel) * usbBytesPerSample;
+            for (ULONG frame = 0; frame < frames; frame++)
             {
                 // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - srcIndexInRtPacket, dstIndex = %u, %u", srcIndexInRtPacket, dstIndex);
+                const bool inBounds = ((dstIndex + m_outputBytesPerSample) <= length) && ((srcIndexInRtPacket + m_outputBytesPerSample) <= rtPacketInfo->RtPacketSize);
 
                 // To accommodate differing specifications between the bytesPerSample of the device and ACX audio, the following code modifications are necessary.
-                if (copySamples)
+                if (copySamples && inBounds)
                 {
                     if (m_outputBytesPerSample == 2)
                     {
@@ -630,12 +650,13 @@ RtPacketObject::CopyFromRtPacketToOutputData(
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - acxCh, rtPacketIndex, srcIndexInRtPacket, %u, %u, %u", acxCh, rtPacketIndex, srcIndexInRtPacket);
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - dstData, buffer, length = %p, %p, %u", dstData, buffer, length);
 
-            for (ULONG dstIndex = (acxCh + rtPacketInfo->UsbChannel) * usbBytesPerSample; dstIndex < length;)
+            ULONG dstIndex = (acxCh + rtPacketInfo->UsbChannel) * usbBytesPerSample;
+            for (ULONG frame = 0; frame < frames; frame++)
             {
                 // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - srcIndexInRtPacket, dstIndex = %u, %u", srcIndexInRtPacket, dstIndex);
 
                 float * outSample = (float *)(dstData + dstIndex);
-                if (copySamples)
+                if (copySamples && ((dstIndex + sizeof(float)) <= length) && ((srcIndexInRtPacket + sizeof(float)) <= rtPacketInfo->RtPacketSize))
                 {
                     *outSample = *outSample + *(float *)(srcData + srcIndexInRtPacket);
                 }
@@ -702,7 +723,7 @@ RtPacketObject::CopyFromRtPacketToOutputData(
             bytesCopiedSrcDataUpToBoundary = rtPacketInfo->RtPacketSize - srcIndexInRtPacket;
 
             srcData = ((PBYTE)rtPacketInfo->RtPackets[rtPacketIndex]);
-            RtlCopyMemory(dstData + (rtPacketInfo->RtPacketSize - srcIndexInRtPacket), srcData, length - (rtPacketInfo->RtPacketSize - srcIndexInRtPacket));
+            RtlCopyMemory(dstData + (rtPacketInfo->RtPacketSize - srcIndexInRtPacket), srcData, min(length - (rtPacketInfo->RtPacketSize - srcIndexInRtPacket), rtPacketInfo->RtPacketSize));
 
             bytesCopiedUpToBoundary = totalProcessedBytesSoFar + (rtPacketInfo->RtPacketSize - srcIndexInRtPacket);
             srcIndexInRtPacket = length - (rtPacketInfo->RtPacketSize - srcIndexInRtPacket);
@@ -802,8 +823,15 @@ RtPacketObject::CopyToRtPacketFromInputData(
     IF_TRUE_ACTION_JUMP((rtPacketInfo->RtPackets == nullptr) || (rtPacketInfo->RtPacketsCount == 0), status = STATUS_SUCCESS, CopyToRtPacketFromInputData_Exit);
     IF_TRUE_ACTION_JUMP(rtPacketInfo->RtPacketSize == 0, status = STATUS_UNSUCCESSFUL, CopyToRtPacketFromInputData_Exit);
     IF_TRUE_ACTION_JUMP(rtPacketInfo->Pause, status = STATUS_SUCCESS, CopyToRtPacketFromInputData_Exit);
+    IF_TRUE_ACTION_JUMP((usbBytesPerSample * usbChannels) == 0, status = STATUS_UNSUCCESSFUL, CopyToRtPacketFromInputData_Exit);
 
     bool filledRtPacket = false;
+
+    //
+    // Every channel advances by the same number of whole USB frames, so RtPacketPosition stays frame aligned.
+    // A trailing partial frame from the device is dropped.
+    //
+    ULONG frames = length / (usbBytesPerSample * usbChannels);
 
     switch (m_audioIsochronousEngine->GetAudioStreamPropertySet().AudioProperty.CurrentSampleFormat)
     {
@@ -819,12 +847,19 @@ RtPacketObject::CopyToRtPacketFromInputData(
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - acxCh, rtPacketIndex, dstIndexInRtPacket, %u, %u, %u", acxCh, rtPacketIndex, dstIndexInRtPacket);
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - srcData, buffer, length = %p, %p, %u", srcData, buffer, length);
 
-            for (ULONG srcIndex = (acxCh + rtPacketInfo->UsbChannel) * usbBytesPerSample; srcIndex < length;)
+            ULONG srcIndex = (acxCh + rtPacketInfo->UsbChannel) * usbBytesPerSample;
+            for (ULONG frame = 0; frame < frames; frame++)
             {
                 // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - dstIndexInRtPacket, dstIndex = %u, %u", dstIndexInRtPacket, srcIndex);
+                const bool dstInBounds = (dstIndexInRtPacket + m_inputBytesPerSample) <= rtPacketInfo->RtPacketSize;
+                const bool srcInBounds = (srcIndex + m_inputBytesPerSample) <= length;
 
                 // To accommodate differing specifications between the bytesPerSample of the device and ACX audio, the following code modifications are necessary.
-                if (copySamples)
+                if (!dstInBounds)
+                {
+                    // Skip a sample that would cross the end of the RT packet.
+                }
+                else if (copySamples && srcInBounds)
                 {
                     if (m_inputBytesPerSample == 2)
                     {
@@ -888,11 +923,16 @@ RtPacketObject::CopyToRtPacketFromInputData(
 
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - acxCh, rtPacketIndex, dstIndexInRtPacket, %u, %u, %u", acxCh, rtPacketIndex, dstIndexInRtPacket);
             TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - srcData, buffer, length = %p, %p, %u", srcData, buffer, length);
-            for (ULONG srcIndex = (acxCh + rtPacketInfo->UsbChannel) * usbBytesPerSample; srcIndex < length;)
+            ULONG srcIndex = (acxCh + rtPacketInfo->UsbChannel) * usbBytesPerSample;
+            for (ULONG frame = 0; frame < frames; frame++)
             {
                 // TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, " - dstIndexInRtPacket, dstIndex = %u, %u", dstIndexInRtPacket, srcIndex);
 
-                if (copySamples)
+                if ((dstIndexInRtPacket + sizeof(float)) > rtPacketInfo->RtPacketSize)
+                {
+                    // Skip a sample that would cross the end of the RT packet.
+                }
+                else if (copySamples && ((srcIndex + sizeof(float)) <= length))
                 {
                     *((float *)(dstData + dstIndexInRtPacket)) = *((float *)(srcData + srcIndex));
                 }
@@ -926,7 +966,7 @@ RtPacketObject::CopyToRtPacketFromInputData(
     case UACSampleFormat::UAC_SAMPLE_FORMAT_IEC61937_DTS_III:
     case UACSampleFormat::UAC_SAMPLE_FORMAT_TYPE_III_WMA: {
         ASSERT(usbChannels == rtPacketInfo->Channels);
-        ASSERT(m_inputBytesPerSample = 2);
+        ASSERT(m_inputBytesPerSample == 2);
         ASSERT(rtPacketInfo->UsbChannel == 0);
         ULONG rtPacketIndex = (rtPacketInfo->RtPacketPosition / rtPacketInfo->RtPacketSize) % rtPacketInfo->RtPacketsCount;
         ULONG dstIndexInRtPacket = rtPacketInfo->RtPacketPosition % rtPacketInfo->RtPacketSize;
@@ -957,7 +997,7 @@ RtPacketObject::CopyToRtPacketFromInputData(
             bytesCopiedDstDataUpToBoundary = rtPacketInfo->RtPacketSize - dstIndexInRtPacket;
 
             dstData = ((PBYTE)rtPacketInfo->RtPackets[rtPacketIndex]);
-            RtlCopyMemory(dstData, srcData + (rtPacketInfo->RtPacketSize - dstIndexInRtPacket), length - (rtPacketInfo->RtPacketSize - dstIndexInRtPacket));
+            RtlCopyMemory(dstData, srcData + (rtPacketInfo->RtPacketSize - dstIndexInRtPacket), min(length - (rtPacketInfo->RtPacketSize - dstIndexInRtPacket), rtPacketInfo->RtPacketSize));
 
             bytesCopiedUpToBoundary = totalProcessedBytesSoFar + (rtPacketInfo->RtPacketSize - dstIndexInRtPacket);
             bytesCopiedDstData += length;

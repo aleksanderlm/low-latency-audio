@@ -3428,7 +3428,10 @@ NTSTATUS USBAudio2ControlInterface::SetDefaultAttributeAll(
 
     RETURN_NTSTATUS_IF_FAILED(SetDefaultSelectorUnit(deviceContext));
 
-    RETURN_NTSTATUS_IF_FAILED(SetDefaultFeatureUnit(deviceContext));
+    // Do not change Feature Unit settings (volume, mute, etc.) at driver load.
+    // Calling SetDefaultFeatureUnit here sets the volume to its maximum, which can
+    // unexpectedly override the volume the user has set on the device itself.
+    // RETURN_NTSTATUS_IF_FAILED(SetDefaultFeatureUnit(deviceContext));
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DESCRIPTOR, "%!FUNC! Exit %!STATUS!", status);
 
@@ -5058,7 +5061,9 @@ bool USBAudio2ControlInterface::InterlockedGetUpdatedEntity(
     PAGED_CODE();
 
     entityID = 0;
-    for (ULONG arrayIndex = 0; arrayIndex < (sizeof(bitmap) / sizeof(bitmap[0])); arrayIndex++)
+    // bitmap is a pointer here, so sizeof(bitmap) cannot be used for the element count.
+    constexpr ULONG c_bitmapCount = 8;
+    for (ULONG arrayIndex = 0; arrayIndex < c_bitmapCount; arrayIndex++)
     {
         if (InterlockedCompareExchange((volatile LONG *)&(bitmap[arrayIndex]), 0, 0))
         {
@@ -7657,6 +7662,21 @@ USBAudioStreamInterfaceGroup::GetStreamChannelInfo(
         }
         volumeUnitID = muteUnitID = USBAudioConfiguration::InvalidID;
     }
+    else
+    {
+        //
+        // Some devices report fewer channels in the terminal than the
+        // AS interface carries. The AS interface's bNrChannels is the
+        // number of channels in the data stream, so use the larger count
+        // and give every channel an endpoint.
+        //
+        const ULONG usbChannels = isInput ? audioStreamPropertySet.InputProperty.UsbChannels : audioStreamPropertySet.OutputProperty.UsbChannels;
+        if (numOfChannels < usbChannels)
+        {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, "The terminal reports %u channels, but the AS interface carries %u. Using %u. terminal link 0x%02x", numOfChannels, usbChannels, usbChannels, terminalLink);
+            numOfChannels = static_cast<UCHAR>(usbChannels);
+        }
+    }
     TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - %!bool! %u channels, terminal type 0x%x, volumeUnitID 0x%02x, muteUnitID 0x%02x", isInput, numOfChannels, terminalType, volumeUnitID, muteUnitID);
 
     return status;
@@ -7817,30 +7837,48 @@ USBAudioStreamInterfaceGroup::GetInformationForHostPin(
 
     NTSTATUS status = m_usbAudioControlInterface->GetInformationForHostPin(m_deviceContext, unitID, numOfChannels);
 
-    if (numOfChannels == 0)
+    //
+    // Find the AS interface linked to this terminal. Its bNrChannels is the
+    // number of channels in the data stream, so use it when the topology
+    // reports no channels or fewer channels than the stream carries.
+    //
+    UCHAR streamChannels = 0;
+    bool  foundStreamChannels = false;
+    for (auto usbAudioInterfaceInfo : m_usbAudioStreamInterfaceInfo)
     {
-        status = STATUS_UNSUCCESSFUL;
-        for (auto usbAudioInterfaceInfo : m_usbAudioStreamInterfaceInfo)
+        if (usbAudioInterfaceInfo != nullptr)
         {
-            if (usbAudioInterfaceInfo != nullptr)
+            UCHAR terminalLink = USBAudioConfiguration::InvalidID;
+            // Gets the terminal link defined in the Class-Specific AS Interface Descriptor.
+            if (usbAudioInterfaceInfo->GetTerminalLink(terminalLink))
             {
-                UCHAR terminalLink = USBAudioConfiguration::InvalidID;
-                // Gets the terminal link defined in the Class-Specific AS Interface Descriptor.
-                if (usbAudioInterfaceInfo->GetTerminalLink(terminalLink))
+                if (terminalLink == unitID)
                 {
-                    if (terminalLink == unitID)
-                    {
-                        TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - terminal link 0x%02x", terminalLink);
+                    TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DESCRIPTOR, " - terminal link 0x%02x", terminalLink);
 
-                        if (usbAudioInterfaceInfo->GetChannels(numOfChannels))
-                        {
-                            status = STATUS_SUCCESS;
-                            break;
-                        }
+                    if (usbAudioInterfaceInfo->GetChannels(streamChannels))
+                    {
+                        foundStreamChannels = true;
+                        break;
                     }
                 }
             }
         }
+    }
+
+    if (numOfChannels == 0)
+    {
+        status = STATUS_UNSUCCESSFUL;
+        if (foundStreamChannels)
+        {
+            numOfChannels = streamChannels;
+            status = STATUS_SUCCESS;
+        }
+    }
+    else if (foundStreamChannels && (numOfChannels < streamChannels))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DESCRIPTOR, "Unit 0x%02x reports %u channels, but the AS interface carries %u. Using %u.", unitID, numOfChannels, streamChannels, streamChannels);
+        numOfChannels = streamChannels;
     }
 
     return status;
@@ -9229,6 +9267,16 @@ Return Value:
         if (leftChannelName[index] != rightChannelName[index])
         {
             break;
+        }
+    }
+
+    // Don't split a number: "Output 11" and "Output 12" become "Output 11/12", not "Output 11/2".
+    auto isDigit = [](WCHAR character) { return (character >= L'0') && (character <= L'9'); };
+    if (((index < leftLength) && isDigit(leftChannelName[index])) || ((index < rightLength) && isDigit(rightChannelName[index])))
+    {
+        while ((index > 0) && isDigit(leftChannelName[index - 1]))
+        {
+            index--;
         }
     }
 
