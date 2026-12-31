@@ -1,0 +1,123 @@
+name: Build Low-Latency Audio Driver cut offset (PR #84)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_arm64:
+        description: 'Собирать также ARM64'
+        type: boolean
+        default: false
+      apply_idle_fix:
+        description: 'Накатить PR #55 (отключить USB selective suspend по умолчанию)'
+        type: boolean
+        default: true
+      out_offset:
+        description: 'OutputBufferOperationOffset для 4–96 (0xf000000c=1.5мс сток, 0xb0000001=1мс, 0xf0000006=0.75мс, 0xf0000004=0.5мс, 0xf0000002=0.25мс)'
+        type: choice
+        default: '0xb0000001'
+        options:
+          - '0xf000000c'
+          - '0xb0000001'
+          - '0xf0000006'
+          - '0xf0000004'
+          - '0xf0000002'
+
+jobs:
+  build:
+    name: Build Driver, ASIO, Control Panel & Selector (PR #84)
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout low-latency-audio (PR #84)
+        uses: actions/checkout@v7
+        with:
+          repository: microsoft/low-latency-audio
+          ref: psychlist1972-uac2-usb-completion-cpu
+
+      - name: Checkout ASIO SDK 2.3.5 (aleksanderlm/asiosdk)
+        uses: actions/checkout@v7
+        with:
+          repository: aleksanderlm/asiosdk
+          path: _asiosdk
+
+      - name: Copy ASIO SDK files to src/uac2-asio/asio
+        shell: pwsh
+        run: |
+          $targetDir = Join-Path $env:GITHUB_WORKSPACE "src\uac2-asio\asio"
+          $asioCommon = Join-Path $env:GITHUB_WORKSPACE "_asiosdk\common"
+
+          if (-not (Test-Path $targetDir)) {
+            New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+          }
+
+          Copy-Item -Path "$asioCommon\*.h", "$asioCommon\*.cpp" -Destination $targetDir -Force
+          Remove-Item -Path (Join-Path $env:GITHUB_WORKSPACE "_asiosdk") -Recurse -Force
+
+      - name: Unlock low buffer sizes in Control Panel (remove #if _DEBUG)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vm = "src\asio-control-panel\AsioViewModel.cpp"
+          $content = Get-Content $vm -Raw
+          $pattern = '(?s)(#if _DEBUG\r?\n)(.*?m_bufferSizes\.Append\(static_cast<uint16_t>\(4 \* bufferCoefficient\)\);.*?\r?\n)(#endif)'
+          $patched = [regex]::Replace($content, $pattern, '$2')
+          if ($patched -eq $content) {
+            throw "Не нашёл блок #if _DEBUG вокруг LoadBufferSizes в $vm"
+          }
+          Set-Content -Path $vm -Value $patched -Encoding UTF8 -NoNewline
+          Write-Host "Низкие буферы в AsioViewModel.cpp разблокированы."
+
+      - name: Tune OutputBufferOperationOffset for low buffers (4-96)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $offset = '${{ inputs.out_offset }}'
+          if (-not $offset) { $offset = '0xb0000001' }
+          if ($offset -eq '0xf000000c') {
+            Write-Host "Оставляю стоковый 0xf000000c (1.5 мс)."
+            exit 0
+          }
+          $file = "src\uac2-driver\AudioIsochronousEngine.cpp"
+          $content = Get-Content $file -Raw
+          $matchesCount = ([regex]::Matches($content, '0xf000000c')).Count
+          if ($matchesCount -eq 0) {
+            throw "Не нашёл 0xf000000c в $file"
+          }
+          $patched = $content -replace '0xf000000c', $offset
+          Set-Content -Path $file -Value $patched -Encoding UTF8 -NoNewline
+          Write-Host "Заменил $matchesCount вхождений 0xf000000c -> $offset"
+
+      - name: Build with build-all.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vsWhere -latest -products * -property installationPath
+          if (-not $vsPath) { throw "Visual Studio не найдена!" }
+
+          Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=amd64 -host_arch=amd64"
+
+          $platforms = if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.build_arm64 }}' -eq 'true') {
+            @('x64', 'Arm64')
+          } else {
+            @('x64')
+          }
+
+          & .\build\build-all.ps1 `
+            -Target Driver,Asio,Apps,Stage `
+            -Platform $platforms `
+            -Configuration Release
+
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            throw "build-all.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: low-latency-audio-build-pr84
+          path: build/staging/installer
+          if-no-files-found: warn
